@@ -476,6 +476,29 @@ pre {
   overflow-x: auto;
 }
 
+.preview-slot:empty {
+  display: none;
+}
+
+.log-preview-caption {
+  font-size: 11px;
+  color: var(--color-text-muted);
+  margin-bottom: 6px;
+}
+
+.log-preview-caption code {
+  color: var(--color-brand);
+}
+
+.log-preview-frame {
+  display: block;
+  width: 100%;
+  height: 360px;
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  background: #ffffff;
+}
+
 .domain-card {
   background: var(--color-bg-card);
   border-radius: 8px;

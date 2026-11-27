@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use axum::{
     Json, Router,
-    extract::Query,
+    extract::{Path, Query},
     http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::{delete, get, post, put},
@@ -96,6 +96,7 @@ async fn main() {
         // HTML data routes
         .route("/api/html/dashboard-stats", get(serve_dashboard_stats))
         .route("/api/html/logs", get(serve_log_table))
+        .route("/api/html/logs/:req_id/preview", get(serve_log_preview))
         // Server config
         .route(
             "/api/html/config/server/port",
@@ -121,6 +122,10 @@ async fn main() {
         .route(
             "/api/html/config/log/max-size",
             put(config_routes::update_log_max_size),
+        )
+        .route(
+            "/api/html/config/log/html-preview",
+            put(config_routes::update_log_html_preview),
         )
         // Domain CRUD
         .route("/api/html/config/domain", post(config_routes::add_domain))
@@ -361,4 +366,14 @@ async fn serve_log_table(Query(query): Query<LogTableQuery>) -> impl IntoRespons
     let limit = query.limit.unwrap_or(500);
     let entries = load_log_entries(since, limit).await;
     Html(html::log_rows(&entries, query.search.as_deref()))
+}
+
+/* --- Response Preview (HTML fragment) -------------------------------------- */
+
+async fn serve_log_preview(Path(req_id): Path<String>) -> impl IntoResponse {
+    let body = tokio::task::spawn_blocking(move || dope_core::read_body(&req_id))
+        .await
+        .unwrap_or(None);
+
+    Html(html::log_preview(body.as_deref()))
 }

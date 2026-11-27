@@ -47,6 +47,46 @@ pub fn logs_page() -> String {
     template("logs-page.html").to_string()
 }
 
+/* --- Response Preview ------------------------------------------------------ */
+
+const PREVIEW_CSP: &str = "default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'";
+
+/// A sandboxed, offline snapshot of a captured HTML response.
+pub fn log_preview(body: Option<&str>) -> String {
+    let Some(body) = body.filter(|b| !b.is_empty()) else {
+        return render(
+            template("empty-state.html"),
+            &[(
+                "message",
+                "Preview not available: HTML bodies are cleared when logs rotate, and are only saved while HTML previews are enabled.",
+            )],
+        );
+    };
+
+    render(
+        template("log-preview.html"),
+        &[("srcdoc", &html_esc(&srcdoc_with_csp(body)))],
+    )
+}
+
+/// Put a blocking CSP before any page content so nothing remote is fetched.
+fn srcdoc_with_csp(body: &str) -> String {
+    let csp = format!(
+        r##"<meta http-equiv="Content-Security-Policy" content="{}">"##,
+        PREVIEW_CSP
+    );
+    let lowered = body.to_ascii_lowercase();
+    for marker in ["<head", "<!doctype"] {
+        if let Some(start) = lowered.find(marker)
+            && let Some(rel_end) = body[start..].find('>')
+        {
+            let end = start + rel_end + 1;
+            return format!("{}{}{}", &body[..end], csp, &body[end..]);
+        }
+    }
+    format!("{}{}", csp, body)
+}
+
 pub fn log_rows(entries: &[LogEntry], search: Option<&str>) -> String {
     let filtered = match search {
         Some(q) if !q.is_empty() => {
@@ -96,6 +136,7 @@ pub fn log_rows(entries: &[LogEntry], search: Option<&str>) -> String {
 /* --- Log Helpers ----------------------------------------------------------- */
 
 struct LogGroup {
+    req_id: String,
     request: Option<LogEntry>,
     response: Option<LogEntry>,
     error: Option<LogEntry>,
@@ -107,7 +148,8 @@ fn group_log_entries(entries: &[LogEntry]) -> Vec<LogGroup> {
     for e in entries {
         let id = e.req_id().to_string();
         let ts = e.ts();
-        let g = map.entry(id).or_insert(LogGroup {
+        let g = map.entry(id.clone()).or_insert(LogGroup {
+            req_id: id,
             request: None,
             response: None,
             error: None,
@@ -280,6 +322,24 @@ fn combined_row(g: &LogGroup, show_expanded: bool) -> String {
         String::new()
     };
 
+    // Only rows with a captured body get a lazy preview fetch on expand.
+    let has_html_preview = resp.as_ref().is_some_and(|r| match r {
+        LogEntry::Response {
+            content_type,
+            body_preview,
+            ..
+        } => content_type.to_ascii_lowercase().contains("text/html") && !body_preview.is_empty(),
+        _ => false,
+    });
+    let preview_attrs = if has_html_preview {
+        format!(
+            r##" hx-get="/api/html/logs/{}/preview" hx-trigger="previewRequested once" hx-swap="innerHTML""##,
+            html_esc(&g.req_id)
+        )
+    } else {
+        String::new()
+    };
+
     render(
         template("combined-row.html"),
         &[
@@ -291,6 +351,7 @@ fn combined_row(g: &LogGroup, show_expanded: bool) -> String {
             ("resp_details", &resp_details),
             ("details_display", "none"),
             ("details", &details_expanded),
+            ("preview_attrs", &preview_attrs),
         ],
     )
 }
@@ -371,6 +432,14 @@ pub fn config_page(config: &Config) -> String {
                 if config.log_enabled() { " checked" } else { "" },
             ),
             ("log_max_size", &config.log_max_size().to_string()),
+            (
+                "html_preview_checked",
+                if config.html_preview_enabled() {
+                    " checked"
+                } else {
+                    ""
+                },
+            ),
             ("domain_cards", &domain_list(config)),
         ],
     )
@@ -755,5 +824,94 @@ mod tests {
 
         assert!(!page.contains("</textarea><script>"));
         assert!(page.contains("&lt;/textarea&gt;"));
+    }
+
+    #[test]
+    fn config_page_exposes_html_preview_toggle() {
+        let page = config_page(&Config::default());
+        assert!(page.contains(r##"id="cfg-log-html-preview" name="cfg-log-html-preview""##));
+        assert!(!page.contains(r##"name="cfg-log-html-preview" checked"##));
+
+        let mut config = Config::default();
+        config.log = Some(dope_core::LogConfig {
+            html_preview: Some(true),
+            ..Default::default()
+        });
+        let page = config_page(&config);
+        assert!(
+            page.contains(r##"id="cfg-log-html-preview" name="cfg-log-html-preview" checked"##)
+        );
+    }
+
+    #[test]
+    fn log_preview_is_a_sandboxed_offline_snapshot() {
+        let body = "<html><head><script>alert(1)</script></head><body onload=\"alert(2)\">\"><img src=\"https://evil.test/x\"></body></html>";
+        let page = log_preview(Some(body));
+
+        assert!(page.contains(r##"sandbox="""##));
+        assert!(page.contains(r##"referrerpolicy="no-referrer""##));
+        // The srcdoc attribute is escaped, so CSP quotes appear as entities here.
+        assert!(page.contains("default-src &#39;none&#39;"));
+        assert!(page.contains("base-uri &#39;none&#39;"));
+        assert!(page.contains("form-action &#39;none&#39;"));
+        // The raw body must never appear as markup inside the panel document.
+        assert!(!page.contains("<body onload="));
+        assert!(page.contains("&lt;body onload="));
+    }
+
+    #[test]
+    fn log_preview_reports_missing_bodies() {
+        let page = log_preview(None);
+        assert!(page.contains("Preview not available"));
+        assert!(!page.contains("<iframe"));
+    }
+
+    #[test]
+    fn preview_csp_is_injected_before_page_content() {
+        let out = srcdoc_with_csp("<html><head><title>t</title></head><body>x</body></html>");
+        assert!(out.starts_with("<html><head><meta http-equiv=\"Content-Security-Policy\""));
+        assert!(out.find("Content-Security-Policy").unwrap() < out.find("<title>").unwrap());
+
+        let doctype = srcdoc_with_csp("<!DOCTYPE html><html><body>x</body></html>");
+        assert!(doctype.starts_with("<!DOCTYPE html><meta http-equiv="));
+
+        let fragment = srcdoc_with_csp("<div>x</div>");
+        assert!(fragment.starts_with("<meta http-equiv="));
+    }
+
+    #[test]
+    fn log_rows_lazy_load_previews_only_for_html_with_a_body() {
+        let request = |id: &str, uri: &str, ts: u64| LogEntry::Request {
+            req_id: id.to_string(),
+            ts,
+            method: "GET".to_string(),
+            uri: uri.to_string(),
+            host: "example.com".to_string(),
+            user_agent: "-".to_string(),
+            accept: "-".to_string(),
+        };
+        let entries = vec![
+            request("test-req-1", "https://example.com/", 1000),
+            LogEntry::Response {
+                req_id: "test-req-1".to_string(),
+                ts: 1001,
+                status: 200,
+                content_type: "text/html; charset=utf-8".to_string(),
+                body_preview: "<html></html>".to_string(),
+            },
+            request("test-req-2", "https://example.com/api", 2000),
+            LogEntry::Response {
+                req_id: "test-req-2".to_string(),
+                ts: 2001,
+                status: 200,
+                content_type: "application/json".to_string(),
+                body_preview: "{}".to_string(),
+            },
+        ];
+
+        let rows = log_rows(&entries, None);
+        assert!(rows.contains(r##"hx-get="/api/html/logs/test-req-1/preview""##));
+        assert!(rows.contains(r##"hx-trigger="previewRequested once""##));
+        assert!(!rows.contains("/api/html/logs/test-req-2/preview"));
     }
 }

@@ -53,6 +53,8 @@ dope-panel [OPTIONS]
 ```
 
 The panel serves an HTMX-powered UI on `http://127.0.0.1:9090` to view logs and manage configuration.
+Expanding a log row can show a sandboxed iframe snapshot of the intercepted HTML response. Snapshots
+never execute scripts or load remote assets, and are fetched only when the row is expanded.
 
 ## Default Layout
 
@@ -67,7 +69,8 @@ dope/
 │   └── example.user.js
 ├── logs/
 │   ├── dope.log
-│   └── dope-traces.jsonl
+│   ├── dope-traces.jsonl
+│   └── bodies/              # HTML snapshots for panel previews
 └── config.toml
 ```
 
@@ -81,6 +84,7 @@ Inside the config file, you can define:
 - **Script injection rules** — which userscripts run on which domains
 - **Response modifiers** — CSP handling, header injection/removal, script injection position
 - **Request modifiers** — outgoing request header manipulation
+- **Logging** — enable/disable logs, set the size cap, toggle HTML snapshots for panel previews
 
 See the inline comments in the generated config file for details.
 
@@ -110,6 +114,22 @@ Rule matching is explicit:
 
 `passthrough` and `intercept` can be changed from the web panel; they apply to new
 connections without restarting the proxy.
+
+### Logging and previews
+
+```toml
+[log]
+enabled = true
+max_size = 10485760    # 10 MB: shared by dope-traces.jsonl and logs/bodies/
+html_preview = false   # opt in to HTML bodies for iframe previews in the panel
+```
+
+Each captured body is capped at 256 KB. When the combined log size would exceed
+`max_size`, the JSONL file is truncated and all stored bodies are cleared together, so
+the cap covers both. Turning previews off stops collection but leaves existing snapshots
+available until the next rotation. Snapshots are sandboxed, offline: scripts are disabled
+and external images, styles and fonts are blocked. Capturing applies to every
+intercepted HTML response, including pages without rules and paused pages.
 
 ## GM\* Functions
 

@@ -31,8 +31,13 @@
   });
   function toggleRow(tr) {
     var next = tr.nextElementSibling;
-    if (next && next.style.display === 'none') next.style.display = 'table-row';
-    else if (next) next.style.display = 'none';
+    if (next && next.style.display === 'none') {
+      next.style.display = 'table-row';
+      var slot = next.querySelector('.preview-slot');
+      if (slot && window.htmx) htmx.trigger(slot, 'previewRequested');
+    } else if (next) {
+      next.style.display = 'none';
+    }
   }
 </script>
 </body>

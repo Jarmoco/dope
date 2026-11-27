@@ -118,10 +118,13 @@ pub struct ServerConfig {
     pub passthrough: Option<Vec<String>>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub struct LogConfig {
     pub enabled: Option<bool>,
     pub max_size: Option<u64>,
+    /// Save full HTML response bodies as sidecar files for iframe previews.
+    #[serde(default)]
+    pub html_preview: Option<bool>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -251,6 +254,14 @@ impl Config {
             .as_ref()
             .and_then(|l| l.max_size)
             .unwrap_or(10 * 1024 * 1024)
+    }
+
+    /// Whether full HTML bodies are captured for panel previews.
+    pub fn html_preview_enabled(&self) -> bool {
+        self.log
+            .as_ref()
+            .and_then(|l| l.html_preview)
+            .unwrap_or(false)
     }
 
     /// Interception policy: "configured" (default), "all", or "none".
@@ -441,7 +452,10 @@ intercept = "configured"
 
 # [log]
 # enabled = true      # set to false to disable request/response logging
-# max_size = 10485760 # rotate log when it exceeds this many bytes (10 MB)
+# max_size = 10485760 # rotate logs when they exceed this many bytes (10 MB)
+#                     # includes full HTML bodies captured for previews
+# html_preview = false # opt in to HTML bodies for iframe previews in the panel
+#                     # bodies are capped at 256 KB each and never run scripts
 
 
 # -----------------------------------------------------------------------------
@@ -563,7 +577,78 @@ fn ensure_log_directory() -> Result<(), std::io::Error> {
     Ok(())
 }
 
+const MAX_BODY_BYTES: u64 = 256 * 1024;
+
+fn body_dir() -> PathBuf {
+    dirs().logs.join("bodies")
+}
+
+/// Sidecar path for a request id, if the id is safe to use as a filename.
+fn body_path(req_id: &str) -> Option<PathBuf> {
+    if req_id.is_empty()
+        || !req_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(body_dir().join(format!("{req_id}.html")))
+}
+
+fn truncate_at_char_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Full HTML body captured for a request, if available.
+pub fn read_body(req_id: &str) -> Option<String> {
+    let path = body_path(req_id)?;
+    std::fs::read_to_string(path).ok()
+}
+
+/// JSONL entries and HTML sidecars share the configured size budget.
+fn log_bytes_used(path: &std::path::Path) -> u64 {
+    let jsonl = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let sidecars = std::fs::read_dir(body_dir())
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|e| e.metadata().ok())
+                .filter(|m| m.is_file())
+                .map(|m| m.len())
+                .sum::<u64>()
+        })
+        .unwrap_or(0);
+    jsonl.saturating_add(sidecars)
+}
+
+fn rotate_logs(path: &std::path::Path) {
+    if let Err(e) = std::fs::write(path, "") {
+        error!("Failed to truncate log file: {}", e);
+    }
+    if let Ok(entries) = std::fs::read_dir(body_dir()) {
+        for entry in entries.flatten() {
+            if entry.file_type().map(|t| t.is_file()).unwrap_or(false)
+                && let Err(e) = std::fs::remove_file(entry.path())
+            {
+                error!("Failed to remove old response body: {}", e);
+            }
+        }
+    }
+}
+
 pub fn append_entry(value: &LogEntry) {
+    append_entry_with_body(value, None);
+}
+
+/// Append a log entry, optionally saving a full HTML body for panel previews.
+pub fn append_entry_with_body(value: &LogEntry, body: Option<&str>) {
     let cfg = load_config();
     if !cfg.log_enabled() {
         return;
@@ -574,17 +659,22 @@ pub fn append_entry(value: &LogEntry) {
         return;
     }
 
-    let path = trace_path();
-    // ponytail: check file size every write — simple enough, add periodic check if perf matters
     let max_size = cfg.log_max_size();
-    if path.exists() {
-        if let Ok(meta) = std::fs::metadata(&path) {
-            if meta.len() > max_size {
-                if let Err(e) = std::fs::write(&path, "") {
-                    error!("Failed to truncate log file: {}", e);
-                }
-            }
-        }
+    let line = serde_json::to_string(value).unwrap_or_default();
+    let body = if cfg.html_preview_enabled() {
+        body.filter(|b| !b.is_empty())
+            .map(|b| truncate_at_char_boundary(b, MAX_BODY_BYTES as usize))
+            .filter(|b| !b.is_empty())
+    } else {
+        None
+    };
+
+    let incoming =
+        (line.len() as u64 + 1).saturating_add(body.map(|b| b.len() as u64).unwrap_or(0));
+    let path = trace_path();
+    // ponytail: check combined size every write — simple enough, add periodic check if perf matters
+    if log_bytes_used(&path).saturating_add(incoming) > max_size {
+        rotate_logs(&path);
     }
 
     if let Err(e) = std::fs::OpenOptions::new()
@@ -592,12 +682,19 @@ pub fn append_entry(value: &LogEntry) {
         .append(true)
         .open(&path)
         .and_then(|mut file| {
-            let line = serde_json::to_string(value).unwrap_or_default();
             use std::io::Write;
             writeln!(file, "{}", line)
         })
     {
         error!("Failed to write log file: {}", e);
+        return;
+    }
+
+    if let Some(html) = body
+        && let Some(path) = body_path(value.req_id())
+        && let Err(e) = std::fs::create_dir_all(body_dir()).and_then(|_| std::fs::write(path, html))
+    {
+        error!("Failed to write response body: {}", e);
     }
 }
 
@@ -720,5 +817,79 @@ mod tests {
 
         let found = config.get_response_modifiers("example.com").unwrap();
         assert_eq!(found.csp.as_deref(), Some("remove_all"));
+    }
+
+    #[test]
+    fn body_paths_reject_unsafe_request_ids() {
+        let valid = body_path("550e8400-e29b-41d4-a716-446655440000").unwrap();
+        assert!(valid.ends_with("550e8400-e29b-41d4-a716-446655440000.html"));
+        assert_eq!(body_path("../secret"), None);
+        assert_eq!(body_path("a/b"), None);
+        assert_eq!(body_path(""), None);
+    }
+
+    #[test]
+    fn body_truncation_lands_on_a_char_boundary() {
+        let body = "a".repeat(10) + "é" + &"b".repeat(10);
+        let truncated = truncate_at_char_boundary(&body, 11);
+        assert_eq!(truncated.len(), 10);
+        assert!(truncated.ends_with('a'));
+        assert_eq!(truncate_at_char_boundary(&body, 12).len(), 12);
+    }
+
+    #[test]
+    fn html_preview_is_opt_in() {
+        assert!(!Config::default().html_preview_enabled());
+        let mut config = Config::default();
+        config.log = Some(LogConfig {
+            html_preview: Some(true),
+            ..Default::default()
+        });
+        assert!(config.html_preview_enabled());
+    }
+
+    #[test]
+    fn rotation_clears_bodies_and_keeps_combined_size_within_cap() {
+        let root = std::env::temp_dir().join(format!("dope-core-log-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        let config_path = root.join("config.toml");
+        let write_config = |preview: bool| {
+            std::fs::write(
+                &config_path,
+                format!(
+                    "[server]\nport = 8080\n[log]\nenabled = true\nmax_size = 4096\nhtml_preview = {preview}\n"
+                ),
+            )
+            .unwrap();
+        };
+        write_config(true);
+        init_dirs(Dirs {
+            config: config_path.clone(),
+            scripts: root.join("scripts"),
+            logs: root.join("logs"),
+        });
+
+        let entry = |id: &str| LogEntry::Response {
+            req_id: id.to_string(),
+            ts: 1,
+            status: 200,
+            content_type: "text/html".to_string(),
+            body_preview: "x".to_string(),
+        };
+
+        append_entry_with_body(&entry("body-1"), Some(&"x".repeat(3000)));
+        assert!(read_body("body-1").is_some());
+
+        append_entry_with_body(&entry("body-2"), Some(&"y".repeat(3000)));
+        assert!(read_body("body-1").is_none());
+        assert!(read_body("body-2").is_some());
+        assert!(log_bytes_used(&trace_path()) <= 4096);
+
+        write_config(false);
+        append_entry_with_body(&entry("body-3"), Some("z"));
+        assert!(read_body("body-3").is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

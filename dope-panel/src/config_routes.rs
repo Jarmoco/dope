@@ -106,6 +106,7 @@ pub async fn update_log_enabled() -> impl IntoResponse {
         .get_or_insert(dope_core::LogConfig {
             enabled: None,
             max_size: None,
+            ..Default::default()
         })
         .enabled = Some(enabled);
     save_config(&config).await;
@@ -121,12 +122,28 @@ pub async fn update_log_max_size(Form(body): Form<HashMap<String, String>>) -> i
                 .get_or_insert(dope_core::LogConfig {
                     enabled: None,
                     max_size: None,
+                    ..Default::default()
                 })
                 .max_size = Some(size);
         }
     }
     save_config(&config).await;
     ok_html_with_toast(html::config_page(&config), "Max log size updated")
+}
+
+pub async fn update_log_html_preview() -> impl IntoResponse {
+    let mut config = load_config().await;
+    let enabled = !config.html_preview_enabled();
+    config
+        .log
+        .get_or_insert(dope_core::LogConfig {
+            enabled: None,
+            max_size: None,
+            ..Default::default()
+        })
+        .html_preview = Some(enabled);
+    save_config(&config).await;
+    ok_html_with_toast(html::config_page(&config), "HTML previews toggled")
 }
 
 /* --- Domain CRUD ----------------------------------------------------------- */

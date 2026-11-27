@@ -160,23 +160,33 @@ impl HttpHandler for TrafficHandler {
             return res;
         }
 
-        if cfg.server.pause.unwrap_or(false) {
-            info!("Paused — forwarding {} untouched", domain);
+        let paused = cfg.server.pause.unwrap_or(false);
+        let has_rules = !domain.is_empty()
+            && (cfg.has_scripts_for(&domain) || cfg.get_response_modifiers(&domain).is_some());
+
+        // Without previews, skip decoding pages we are not modifying anyway.
+        if (!cfg.log_enabled() || !cfg.html_preview_enabled()) && (paused || !has_rules) {
+            if paused {
+                info!("Paused — forwarding {} untouched", domain);
+            }
             logging::log_response(&req_id, res.status(), res.headers(), "");
             return res;
         }
 
-        if !cfg.has_scripts_for(&domain) && cfg.get_response_modifiers(&domain).is_none() {
-            logging::log_response(&req_id, res.status(), res.headers(), "");
-            return res;
+        if paused {
+            info!("Paused — forwarding {} untouched", domain);
         }
 
         let (mut parts, body) = res.into_parts();
 
+        // Buffer the original bytes so unmodified responses can be forwarded untouched
+        // while a decoded copy is still available for the log/preview.
         let stream = BodyDataStream::new(body).map_err(std::io::Error::other);
         let mut reader = StreamReader::new(stream);
-
-        let mut decoded_bytes = Vec::new();
+        let mut raw_bytes = Vec::new();
+        if let Err(e) = reader.read_to_end(&mut raw_bytes).await {
+            error!("Body read failed: {}", e);
+        }
 
         let encoding = parts
             .headers
@@ -184,28 +194,37 @@ impl HttpHandler for TrafficHandler {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
 
+        let mut decoded_bytes = Vec::new();
         match encoding {
             "gzip" => {
-                let mut decoder = GzipDecoder::new(reader);
-                if let Err(e) = decoder.read_to_end(&mut decoded_bytes).await {
+                if let Err(e) = GzipDecoder::new(raw_bytes.as_slice())
+                    .read_to_end(&mut decoded_bytes)
+                    .await
+                {
                     error!("Gzip decompression failed: {}", e);
                 }
             }
             "br" => {
-                let mut decoder = BrotliDecoder::new(reader);
-                if let Err(e) = decoder.read_to_end(&mut decoded_bytes).await {
+                if let Err(e) = BrotliDecoder::new(raw_bytes.as_slice())
+                    .read_to_end(&mut decoded_bytes)
+                    .await
+                {
                     error!("Brotli decompression failed: {}", e);
                 }
             }
             "deflate" => {
-                let mut decoder = ZlibDecoder::new(reader);
-                if let Err(e) = decoder.read_to_end(&mut decoded_bytes).await {
+                if let Err(e) = ZlibDecoder::new(raw_bytes.as_slice())
+                    .read_to_end(&mut decoded_bytes)
+                    .await
+                {
                     error!("Zlib decompression failed: {}", e);
                 }
             }
             "zstd" => {
-                let mut decoder = ZstdDecoder::new(reader);
-                if let Err(e) = decoder.read_to_end(&mut decoded_bytes).await {
+                if let Err(e) = ZstdDecoder::new(raw_bytes.as_slice())
+                    .read_to_end(&mut decoded_bytes)
+                    .await
+                {
                     error!("Zstd decompression failed: {}", e);
                 }
             }
@@ -213,9 +232,7 @@ impl HttpHandler for TrafficHandler {
                 if !encoding.is_empty() {
                     warn!("Unsupported encoding: {}", encoding);
                 }
-                if let Err(e) = reader.read_to_end(&mut decoded_bytes).await {
-                    error!("Body read failed: {}", e);
-                }
+                decoded_bytes.extend_from_slice(&raw_bytes);
             }
         }
 
@@ -227,15 +244,18 @@ impl HttpHandler for TrafficHandler {
 
         /* --- Domain matching and modification ------------------------------ */
 
+        if paused || !has_rules {
+            logging::log_response(&req_id, parts.status, &parts.headers, &html);
+            let raw = hudsucker::hyper::body::Bytes::from(raw_bytes);
+            return Response::from_parts(parts, Body::from(http_body_util::Full::new(raw)));
+        }
+
         info!("Response for URL: {} → domain: {}", full_url, domain);
 
-        if !domain.is_empty() {
-            if let Some(response_modifier) = cfg.get_response_modifiers(&domain) {
-                modify::apply_response_modifiers(&mut parts.headers, response_modifier);
-            }
-
-            inject::inject_scripts(&mut html, &domain, &cfg);
+        if let Some(response_modifier) = cfg.get_response_modifiers(&domain) {
+            modify::apply_response_modifiers(&mut parts.headers, response_modifier);
         }
+        inject::inject_scripts(&mut html, &domain, &cfg);
 
         /* --- Finalize ------------------------------------------------------ */
 

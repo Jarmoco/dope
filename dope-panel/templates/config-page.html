@@ -44,6 +44,12 @@
     <input type="number" id="cfg-log-max-size" name="value" value="{log_max_size}" min="0"
            hx-put="/api/html/config/log/max-size" hx-trigger="change" hx-target="#app" hx-swap="innerHTML">
   </div>
+  <div class="config-row">
+    <label>HTML previews</label>
+    <input type="checkbox" id="cfg-log-html-preview" name="cfg-log-html-preview"{html_preview_checked}
+           hx-put="/api/html/config/log/html-preview" hx-trigger="change" hx-target="#app" hx-swap="innerHTML">
+  </div>
+  <p class="hint">Opt-in: save HTML bodies as sidecars for iframe previews in Logs. Each body is capped at 256 KB and shares the Max Size budget with the log; rotation clears both. Turning this off stops collection but keeps existing snapshots until rotation. Previews never run scripts or load remote assets.</p>
 </div>
 <div class="config-section">
   <h3>Domain Rules</h3>

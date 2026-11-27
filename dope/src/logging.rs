@@ -68,7 +68,7 @@ pub fn log_response(
         body_preview,
     };
 
-    dope_core::append_entry(&entry);
+    dope_core::append_entry_with_body(&entry, if body.is_empty() { None } else { Some(body) });
 }
 
 /* --- Error Log ------------------------------------------------------------- */
